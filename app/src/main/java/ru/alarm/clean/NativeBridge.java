@@ -34,13 +34,21 @@ public class NativeBridge {
     private MediaPlayer previewPreparing;
     private Runnable previewPrepareTimeout;
 
-    NativeBridge(Activity activity, Object webView) {
+    NativeBridge(Activity activity) {
         this.activity = activity;
     }
 
+    /* Системный список звуков за сессию не меняется, а collectSounds ходит
+       курсором по RingtoneManager с binder-вызовами на каждую строку. */
+    private String cachedAlarmSounds;
+
     @JavascriptInterface
     public String getAlarmSounds() {
+        if (cachedAlarmSounds != null) {
+            return cachedAlarmSounds;
+        }
         JSONArray result = new JSONArray();
+        boolean complete = false;
         try {
             result.put(soundObject("По умолчанию", ""));
 
@@ -53,10 +61,15 @@ public class NativeBridge {
                 Sound sound = sounds.get(i);
                 result.put(soundObject(sound.title, sound.uri));
             }
+            complete = true;
         } catch (Exception ignored) {
             /* список остаётся пустым — веб-интерфейс покажет значение по умолчанию */
         }
-        return result.toString();
+        String json = result.toString();
+        if (complete) {
+            cachedAlarmSounds = json;
+        }
+        return json;
     }
 
     private void collectSounds(int type, List<Sound> out) {
@@ -167,6 +180,20 @@ public class NativeBridge {
 
             /* Читаем присланный список будильников (до 15). */
             java.util.List<Integer> newIds = new java.util.ArrayList<Integer>();
+            /* Перепланирование нужно не всем: раньше scheduleAlarm(true) гонялся
+               по всему списку на любое изменение (и заодно сносил snooze у всех).
+               Здесь помечаем только те, чьё расписание/включение/звук реально
+               изменилось; остальные каналы в AlarmManager не трогаем. */
+            java.util.Map<Integer, Boolean> scheduleNeeded =
+                    new java.util.HashMap<Integer, Boolean>();
+            java.util.Map<Integer, Boolean> scheduleFresh =
+                    new java.util.HashMap<Integer, Boolean>();
+            long nowMs = System.currentTimeMillis();
+            String globalSoundNew = config.has("soundUri")
+                    ? config.optString("soundUri", "") : null;
+            String globalSoundOld = prefs.getString("soundUri", "");
+            boolean globalSoundChanged = globalSoundNew != null
+                    && !globalSoundNew.equals(globalSoundOld == null ? "" : globalSoundOld);
             JSONArray items = config.optJSONArray("alarms");
             if (items != null) {
                 for (int i = 0; i < items.length() && newIds.size() < AlarmScheduler.MAX_ALARMS; i++) {
@@ -189,6 +216,19 @@ public class NativeBridge {
                             || repeat != prefs.getBoolean(AlarmScheduler.key(id, "repeat"), !repeat)
                             || days != prefs.getInt(AlarmScheduler.key(id, "days"), -1)
                             || skipBefore != prefs.getLong(AlarmScheduler.key(id, "skipBefore"), -1);
+                    boolean enabledChanged = enabled
+                            != prefs.getBoolean(AlarmScheduler.key(id, "enabled"), false);
+                    String oldSound = AlarmScheduler.alarmSoundUri(prefs, id);
+                    if (oldSound == null) oldSound = "";
+                    String newSound = item.has("soundUri")
+                            ? item.optString("soundUri", "")
+                            : (globalSoundChanged ? globalSoundNew : oldSound);
+                    boolean soundChanged = !newSound.equals(oldSound);
+                    long storedTrigger = prefs.getLong(AlarmScheduler.key(id, "triggerAt"), 0);
+                    boolean needsSchedule = changed || enabledChanged || soundChanged
+                            || (enabled && storedTrigger <= nowMs);
+                    scheduleNeeded.put(id, needsSchedule);
+                    scheduleFresh.put(id, changed);
                     editor.putInt(AlarmScheduler.key(id, "hour"), hour);
                     editor.putInt(AlarmScheduler.key(id, "minute"), minute);
                     editor.putBoolean(AlarmScheduler.key(id, "enabled"), enabled);
@@ -250,10 +290,20 @@ public class NativeBridge {
             AlarmScheduler.writeAlarmIds(editor, newIds);
             editor.apply();
 
-            /* Ставим все будильники заново. */
+            /* Перепланируем только изменившиеся; неизменным просто берём
+               сохранённое время срабатывания для ответа «ближайший». */
             long next = 0;
             for (int id : newIds) {
-                long t = AlarmScheduler.scheduleAlarm(activity, id, true);
+                long t;
+                Boolean needed = scheduleNeeded.get(id);
+                if (needed == null || needed) {
+                    Boolean fresh = scheduleFresh.get(id);
+                    t = AlarmScheduler.scheduleAlarm(activity, id, fresh != null && fresh);
+                } else if (prefs.getBoolean(AlarmScheduler.key(id, "enabled"), false)) {
+                    t = prefs.getLong(AlarmScheduler.key(id, "triggerAt"), 0);
+                } else {
+                    t = 0;
+                }
                 if (t > 0 && (next == 0 || t < next)) next = t;
             }
             result.put("next", next);
@@ -784,18 +834,23 @@ public class NativeBridge {
 
     /* Тактильный отклик: короткая вибрация (тап тумблера, удаление свайпом).
        Длительность в мс, безопасно ограничена; разрешения VIBRATE уже в манифесте. */
+    private android.os.Vibrator cachedVibrator;
+
     @JavascriptInterface
     public void haptic(int milliseconds) {
         try {
-            Context ctx = activity.getApplicationContext();
-            android.os.Vibrator vib;
-            if (Build.VERSION.SDK_INT >= 31) {
-                android.os.VibratorManager vm =
-                        (android.os.VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
-                if (vm == null) return;
-                vib = vm.getDefaultVibrator();
-            } else {
-                vib = (android.os.Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            android.os.Vibrator vib = cachedVibrator;
+            if (vib == null) {
+                Context ctx = activity.getApplicationContext();
+                if (Build.VERSION.SDK_INT >= 31) {
+                    android.os.VibratorManager vm =
+                            (android.os.VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                    if (vm == null) return;
+                    vib = vm.getDefaultVibrator();
+                } else {
+                    vib = (android.os.Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+                }
+                cachedVibrator = vib;
             }
             if (vib == null || !vib.hasVibrator()) return;
             long ms = Math.max(8, Math.min(80, milliseconds));

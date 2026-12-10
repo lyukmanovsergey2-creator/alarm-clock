@@ -12,13 +12,15 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
         String action = intent.getAction();
-        AlarmScheduler.logLine(context, "BootReceiver получил: " + action);
+        /* Сначала валидация: раньше logLine (запись в журнал) гонялся
+           на каждый доставленный broadcast, включая не наши. */
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 || "android.intent.action.LOCKED_BOOT_COMPLETED".equals(action)
                 || "android.intent.action.TIME_SET".equals(action)
                 || Intent.ACTION_TIMEZONE_CHANGED.equals(action)
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
                 || "android.intent.action.QUICKBOOT_POWERON".equals(action)) {
+            AlarmScheduler.logLine(context, "BootReceiver получил: " + action);
             try {
                 AlarmScheduler.restore(context,
                         "android.intent.action.LOCKED_BOOT_COMPLETED".equals(action) ? "boot(заблокирован)" : "boot");

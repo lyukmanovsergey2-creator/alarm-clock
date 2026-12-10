@@ -293,6 +293,9 @@ final class UpdateChecker {
             @Override
             public void run() {
                 DownloadResult result = new DownloadResult();
+                HttpURLConnection conn = null;
+                InputStream in = null;
+                OutputStream out = null;
                 try {
                     File dir = new File(activity.getCacheDir(), "update");
                     dir.mkdirs();
@@ -300,13 +303,17 @@ final class UpdateChecker {
                     if (target.exists()) {
                         target.delete();
                     }
-                    HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+                    conn = (HttpURLConnection) new URL(url).openConnection();
                     conn.setConnectTimeout(15000);
                     conn.setReadTimeout(30000);
                     conn.setRequestProperty("User-Agent", "CleanAlarm-App");
+                    int code = conn.getResponseCode();
+                    if (code != 200) {
+                        throw new Exception("HTTP " + code);
+                    }
                     long total = conn.getContentLength();
-                    InputStream in = conn.getInputStream();
-                    OutputStream out = new FileOutputStream(target);
+                    in = conn.getInputStream();
+                    out = new FileOutputStream(target);
                     byte[] buffer = new byte[8192];
                     long done = 0;
                     int lastPct = -1;
@@ -323,8 +330,6 @@ final class UpdateChecker {
                         }
                     }
                     out.flush();
-                    closeQuietly(out);
-                    closeQuietly(in);
                     if (target.length() < 4096) {
                         throw new Exception("файл слишком мал");
                     }
@@ -332,6 +337,12 @@ final class UpdateChecker {
                 } catch (final Exception exception) {
                     result.error = exception.getClass().getSimpleName()
                             + (exception.getMessage() != null ? " " + exception.getMessage() : "");
+                } finally {
+                    closeQuietly(out);
+                    closeQuietly(in);
+                    if (conn != null) {
+                        conn.disconnect();
+                    }
                 }
                 MAIN.post(new Runnable() {
                     @Override

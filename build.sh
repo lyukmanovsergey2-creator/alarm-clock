@@ -10,8 +10,8 @@ SRC="$ROOT/app/src/main"
 BUILD="$ROOT/build"
 ANDROID_JAR="${ANDROID_JAR:-$HOME/android.jar}"
 DX="${DX:-$(command -v d8 || command -v dx || echo /home/opencode/bt34/d8)}"
-VERSION_CODE="${VERSION_CODE:-28}"
-VERSION_NAME="${VERSION_NAME:-2.13}"
+VERSION_CODE="${VERSION_CODE:-30}"
+VERSION_NAME="${VERSION_NAME:-2.15}"
 OUT="${OUT:-$ROOT/AlarmClock.apk}"
 
 [ -f "$ANDROID_JAR" ] || { echo "Не найден android.jar: $ANDROID_JAR"; exit 1; }
@@ -35,7 +35,7 @@ echo "3/6 dx (classes.dex)..."
 if "$DX" --help 2>/dev/null | grep -q -- '--release'; then
   # d8: принимает .class-файлы по одному
   mapfile -t CLASSFILES < <(find "$BUILD/classes" -name '*.class')
-  "$DX" --release --lib "$ANDROID_JAR" --output "$BUILD" "${CLASSFILES[@]}"
+  "$DX" --release --min-api 23 --lib "$ANDROID_JAR" --output "$BUILD" "${CLASSFILES[@]}"
 else
   "$DX" --dex --min-sdk-version=23 --output="$BUILD/classes.dex" "$BUILD/classes"
 fi

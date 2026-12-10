@@ -74,6 +74,7 @@ final class RadioPrewarm {
             mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override
                 public void onPrepared(MediaPlayer prepared) {
+                    boolean ready = false;
                     synchronized (RadioPrewarm.class) {
                         if (prepared != player) {
                             releaseQuiet(prepared);
@@ -84,11 +85,16 @@ final class RadioPrewarm {
                             /* Тишина, но поток живёт и наполняет буфер. */
                             prepared.setVolume(0f, 0f);
                             prepared.start();
-                            AlarmScheduler.logLine(context,
-                                    "prewarm: поток готов — " + host(streamUrl));
+                            ready = true;
                         } catch (Exception exception) {
                             releaseLocked();
                         }
+                    }
+                    /* Журнал — вне synchronized: запись в prefs не должна
+                       держать классовый замок (take()/begin() ждут). */
+                    if (ready) {
+                        AlarmScheduler.logLine(context,
+                                "prewarm: поток готов — " + host(streamUrl));
                     }
                 }
             });

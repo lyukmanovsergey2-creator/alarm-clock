@@ -18,6 +18,11 @@ import android.webkit.WebViewClient;
 
 public class MainActivity extends Activity {
 
+    /* Crash-handler ставится один раз за процесс: раньше каждое пересоздание
+       активити оборачивало обработчик ещё одним слоем — после N пересозданий
+       сбой писал стек N раз. */
+    private static volatile boolean crashHandlerInstalled;
+
     private WebView webView;
     private NativeBridge bridge;
     private int appBackground = Color.parseColor("#0A0B0D");
@@ -32,6 +37,7 @@ public class MainActivity extends Activity {
 
         /* Ловим сбои в журнал: если приложение «моргает» при запуске —
            в журнале появится причина. */
+        if (!crashHandlerInstalled) {
         final Thread.UncaughtExceptionHandler previousHandler =
                 Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
@@ -70,6 +76,8 @@ public class MainActivity extends Activity {
                 }
             }
         });
+        crashHandlerInstalled = true;
+        }
 
         Window window = getWindow();
         window.setStatusBarColor(Color.parseColor("#0A0B0D"));
@@ -116,9 +124,18 @@ public class MainActivity extends Activity {
             settings.setSafeBrowsingEnabled(false);
         }
 
-        bridge = new NativeBridge(this, webView);
+        bridge = new NativeBridge(this);
         webView.addJavascriptInterface(bridge, "NativeAlarm");
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            @SuppressWarnings("deprecation")
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                /* Мост NativeAlarm доступен любой загруженной странице:
+                   навигация разрешена только внутри локального ассета,
+                   всё остальное блокируем. */
+                return url == null || !url.startsWith("file:///android_asset/");
+            }
+        });
         webView.setWebChromeClient(new WebChromeClient());
         webView.loadUrl("file:///android_asset/index.html");
         setContentView(webView);

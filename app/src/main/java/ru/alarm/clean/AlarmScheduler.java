@@ -53,16 +53,46 @@ final class AlarmScheduler {
      * до разблокировки телефона). Это нужно, чтобы будильник восстанавливался
      * по LOCKED_BOOT_COMPLETED, когда пользователь ещё не ввёл пароль.
      */
+    /* Кэш device-protected хранилища: createDeviceProtectedStorageContext() +
+       getSharedPreferences() на каждый вызов — лишняя аллокация контекста
+       (вызовов — сотни за одно applyConfig). Контекст приложения один на процесс. */
+    private static volatile SharedPreferences cachedPrefs;
+
     static SharedPreferences prefs(Context context) {
-        Context storage = context;
-        if (Build.VERSION.SDK_INT >= 24) {
-            try {
-                storage = context.createDeviceProtectedStorageContext();
-            } catch (Exception ignored) {
-                /* остаёмся в обычном хранилище */
+        if (cachedPrefs != null) {
+            return cachedPrefs;
+        }
+        synchronized (AlarmScheduler.class) {
+            if (cachedPrefs != null) {
+                return cachedPrefs;
+            }
+            Context storage = context.getApplicationContext();
+            if (Build.VERSION.SDK_INT >= 24) {
+                try {
+                    storage = storage.createDeviceProtectedStorageContext();
+                } catch (Exception ignored) {
+                    /* остаёмся в обычном хранилище */
+                }
+            }
+            cachedPrefs = storage.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            return cachedPrefs;
+        }
+    }
+
+    /* AlarmManager кэшируем аналогично: getSystemService на каждый чих
+       (cancelPending/setAlarm вызываются пачками при перепланировании). */
+    private static volatile AlarmManager cachedAlarmManager;
+
+    private static AlarmManager alarmManager(Context context) {
+        if (cachedAlarmManager == null) {
+            synchronized (AlarmScheduler.class) {
+                if (cachedAlarmManager == null) {
+                    cachedAlarmManager = (AlarmManager) context.getApplicationContext()
+                            .getSystemService(Context.ALARM_SERVICE);
+                }
             }
         }
-        return storage.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return cachedAlarmManager;
     }
 
     /** Ключ настройки отдельного будильника, например "a3.hour". */
@@ -114,8 +144,13 @@ final class AlarmScheduler {
      * в device-protected после обновления приложения. Вызывать при запуске
      * активности, когда устройство разблокировано.
      */
+    /* Миграция нужна один раз за жизнь процесса: раньше getAll() гонялся
+       при каждом onResume. Обновление приложения убивает процесс — флаг
+       сбросится сам. При исключении флаг не ставим (повторим в следующий раз). */
+    private static volatile boolean migratedChecked;
+
     static void migrateToDeviceProtected(Context context) {
-        if (Build.VERSION.SDK_INT < 24) {
+        if (Build.VERSION.SDK_INT < 24 || migratedChecked) {
             return;
         }
         try {
@@ -123,11 +158,13 @@ final class AlarmScheduler {
             SharedPreferences devicePrefs = device.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             if (!devicePrefs.getAll().isEmpty()) {
                 migrateSingleAlarm(devicePrefs);
+                migratedChecked = true;
                 return;
             }
             SharedPreferences oldPrefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             Map<String, ?> values = oldPrefs.getAll();
             if (values.isEmpty()) {
+                migratedChecked = true;
                 return;
             }
             SharedPreferences.Editor editor = devicePrefs.edit();
@@ -151,6 +188,7 @@ final class AlarmScheduler {
             }
             editor.commit();
             migrateSingleAlarm(devicePrefs);
+            migratedChecked = true;
         } catch (Exception ignored) {
         }
     }
@@ -257,20 +295,37 @@ final class AlarmScheduler {
         logLine(context, line);
     }
 
+    private static final Object LOG_LOCK = new Object();
+    private static final ThreadLocal<java.text.SimpleDateFormat> LOG_FMT =
+            new ThreadLocal<java.text.SimpleDateFormat>() {
+                @Override
+                protected java.text.SimpleDateFormat initialValue() {
+                    return new java.text.SimpleDateFormat("dd.MM HH:mm:ss",
+                            java.util.Locale.US);
+                }
+            };
+
     private static void logLineStatic(SharedPreferences prefs, String line) {
-        try {
-            String old = prefs.getString("diag", "");
-            String stamp = new java.text.SimpleDateFormat("dd.MM HH:mm:ss",
-                    java.util.Locale.US).format(new java.util.Date());
-            StringBuilder buffer = new StringBuilder();
-            String[] lines = old.split("\n");
-            int from = Math.max(0, lines.length - 150);
-            for (int i = from; i < lines.length; i++) {
-                if (!lines[i].isEmpty()) buffer.append(lines[i]).append('\n');
+        /* Журнал пишется с горячих путей (старт, звонок) — синхронный commit()
+           переписывал весь XML и fsync'ился на вызывающем (часто главном)
+           потоке. apply() обновляет память сразу, диск — асинхронно; потеря
+           последних строк при мгновенном убийстве процесса для диагностики
+           приемлема. Блок — чтобы параллельные вызовы не затирали друг друга
+           на read-modify-write. */
+        synchronized (LOG_LOCK) {
+            try {
+                String old = prefs.getString("diag", "");
+                String stamp = LOG_FMT.get().format(new java.util.Date());
+                StringBuilder buffer = new StringBuilder();
+                String[] lines = old.split("\n");
+                int from = Math.max(0, lines.length - 150);
+                for (int i = from; i < lines.length; i++) {
+                    if (!lines[i].isEmpty()) buffer.append(lines[i]).append('\n');
+                }
+                buffer.append(stamp).append(" | ").append(line).append('\n');
+                prefs.edit().putString("diag", buffer.toString()).apply();
+            } catch (Exception ignored) {
             }
-            buffer.append(stamp).append(" | ").append(line).append('\n');
-            prefs.edit().putString("diag", buffer.toString()).commit();
-        } catch (Exception ignored) {
         }
     }
 
@@ -300,12 +355,21 @@ final class AlarmScheduler {
         } else {
             triggerAt = computeTrigger(prefs, id, now);
         }
-        prefs.edit().putLong(key(id, "triggerAt"), triggerAt).apply();
-        /* Старое откладывание больше не нужно: будильник заново поставлен. */
-        prefs.edit().putLong(key(id, "snoozeAt"), 0).apply();
-        cancelPending(context, REQ_SNOOZE_BASE + id * 2, ACTION_SNOOZE, id);
-        cancelPending(context, REQ_SNOOZE_BASE + id * 2 + 1, ACTION_SNOOZE, id);
-        cancelPending(context, REQ_PREPARE_SNOOZE_BASE + id * 2, ACTION_PREPARE, id);
+        SharedPreferences.Editor editor = prefs.edit()
+                .putLong(key(id, "triggerAt"), triggerAt);
+        if (fresh) {
+            /* Расписание будильника реально изменилось — старое откладывание
+               больше не нужно. При fresh=false (только звук/восстановление)
+               snooze не трогаем: раньше он молча отменялся у всех будильников
+               при любом applyConfig. */
+            editor.putLong(key(id, "snoozeAt"), 0);
+        }
+        editor.apply();
+        if (fresh) {
+            cancelPending(context, REQ_SNOOZE_BASE + id * 2, ACTION_SNOOZE, id);
+            cancelPending(context, REQ_SNOOZE_BASE + id * 2 + 1, ACTION_SNOOZE, id);
+            cancelPending(context, REQ_PREPARE_SNOOZE_BASE + id * 2, ACTION_PREPARE, id);
+        }
         setAlarmDual(context, triggerAt, REQ_ALARM_BASE + id * 2, REQ_ALARM_BASE + id * 2 + 1,
                 ACTION_ALARM, id);
         schedulePrewarm(context, REQ_PREPARE_BASE, id, triggerAt, alarmSoundUri(prefs, id));
@@ -429,15 +493,51 @@ final class AlarmScheduler {
 
     /* ————— Восстановление после перезагрузки ————— */
 
+    /* restore() зовётся при каждом onResume и дважды при загрузке
+       (LOCKED_BOOT + BOOT). Если за жизнь процесса расписание уже
+       восстановлено с той же сигнатурой (поля расписания + часовой пояс +
+       звуки для prewarm) — повторный проход только плодит IPC и записи.
+       Обновление приложения убивает процесс, OEM-сброс алярмов между
+       перезапусками процесса ловится пустой сигнатурой. */
+    private static volatile String lastRestoreSignature;
+
+    private static String restoreSignature(SharedPreferences prefs, int[] ids) {
+        StringBuilder s = new StringBuilder();
+        s.append(TimeZone.getDefault().getID()).append('\n');
+        for (int id : ids) {
+            s.append(id).append(':')
+                    .append(prefs.getBoolean(key(id, "enabled"), false) ? 1 : 0)
+                    .append(':').append(prefs.getInt(key(id, "hour"), 7))
+                    .append(':').append(prefs.getInt(key(id, "minute"), 30))
+                    .append(':').append(prefs.getBoolean(key(id, "repeat"), true) ? 1 : 0)
+                    .append(':').append(prefs.getInt(key(id, "days"), NextAlarm.ALL_DAYS))
+                    .append(':').append(prefs.getLong(key(id, "skipBefore"), 0))
+                    .append(':').append(prefs.getLong(key(id, "triggerAt"), 0))
+                    .append(':').append(prefs.getLong(key(id, "snoozeAt"), 0))
+                    .append(':').append(alarmSoundUri(prefs, id))
+                    .append(':').append(prefs.getString(key(id, "snoozeSound"), ""))
+                    .append('\n');
+        }
+        return s.toString();
+    }
+
     static void restore(Context context, String reason) {
         SharedPreferences prefs = prefs(context);
         long now = System.currentTimeMillis();
         int[] ids = alarmIds(prefs);
+        String signatureBefore = restoreSignature(prefs, ids);
+        if (signatureBefore.equals(lastRestoreSignature)) {
+            /* Уже восстановлено в этом процессе с тем же расписанием —
+               повторно AlarmManager не дёргаем. */
+            return;
+        }
         StringBuilder summary = new StringBuilder();
+        boolean deferredMissed = false;
         for (int id : ids) {
             boolean enabled = prefs.getBoolean(key(id, "enabled"), false);
             long triggerAt = prefs.getLong(key(id, "triggerAt"), 0);
             boolean repeat = alarmRepeat(prefs, id);
+            boolean firedMissedThisId = false;
             long next = 0;
             if (enabled) {
                 if (repeat) {
@@ -449,6 +549,7 @@ final class AlarmScheduler {
                         log(context, reason + ": будильник " + id + " пропущен "
                                 + (now - triggerAt) / 1000 + " с назад — звоню сейчас");
                         fireMissed(context, id, prefs);
+                        firedMissedThisId = true;
                     }
                     prefs.edit().putLong(key(id, "triggerAt"), next).apply();
                     setAlarmDual(context, next, REQ_ALARM_BASE + id * 2,
@@ -467,6 +568,7 @@ final class AlarmScheduler {
                        в заблокированном режиме) — звоним сейчас при разблокировке. */
                     summary.append(id).append("→дозвон ");
                     fireMissed(context, id, prefs);
+                    firedMissedThisId = true;
                     prefs.edit()
                             .putBoolean(key(id, "enabled"), false)
                             .putLong(key(id, "triggerAt"), 0)
@@ -491,7 +593,35 @@ final class AlarmScheduler {
                 }
                 schedulePrewarm(context, REQ_PREPARE_SNOOZE_BASE, id, snoozeAt, snoozeSound);
                 summary.append(id).append("→сноуз ");
+            } else if (snoozeAt > 0 && !firedMissedThisId) {
+                /* Snooze протух, пока телефон был выключен: тот же дозвон,
+                   что и у основных будильников (раньше молча терялся). */
+                String snoozeSound = prefs.getString(key(id, "snoozeSound"), "");
+                if (snoozeSound == null || snoozeSound.isEmpty()) {
+                    snoozeSound = alarmSoundUri(prefs, id);
+                }
+                if (now - snoozeAt <= MISSED_WINDOW_MS && !AlarmService.running) {
+                    log(context, reason + ": snooze будильника " + id + " пропущен "
+                            + (now - snoozeAt) / 1000 + " с назад — звоню сейчас");
+                    try {
+                        AlarmService.start(context, snoozeSound, false, id);
+                    } catch (Exception exception) {
+                        log(context, "дозвон snooze не удался: " + exception);
+                    }
+                    prefs.edit().putLong(key(id, "snoozeAt"), 0).apply();
+                    summary.append(id).append("→сноуз-дозвон ");
+                } else if (now - snoozeAt <= MISSED_WINDOW_MS && AlarmService.running) {
+                    /* Сейчас звенит другой: не гасим snoozeAt и не запоминаем
+                       сигнатуру — следующий restore дозвонит после звонка. */
+                    deferredMissed = true;
+                } else {
+                    /* Давно протухший snooze чистим, чтобы не висел мёртвым грузом. */
+                    prefs.edit().putLong(key(id, "snoozeAt"), 0).apply();
+                }
             }
+        }
+        if (!deferredMissed) {
+            lastRestoreSignature = restoreSignature(prefs, alarmIds(prefs));
         }
         log(context, reason + ": будильников " + ids.length + (summary.length() > 0
                 ? " — " + summary.toString().trim() : " (все выключены)"));
@@ -518,10 +648,25 @@ final class AlarmScheduler {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
+    private static PendingIntent pendingExisting(Context context, int requestCode,
+                                                 String action, int id) {
+        Intent intent = new Intent(context, AlarmReceiver.class);
+        intent.setAction(action);
+        intent.putExtra(EXTRA_ALARM_ID, id);
+        return PendingIntent.getBroadcast(context, requestCode, intent,
+                PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE);
+    }
+
     private static void cancelPending(Context context, int requestCode, String action, int id) {
         try {
-            PendingIntent pendingIntent = pending(context, requestCode, action, id);
-            AlarmManager manager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+            /* FLAG_NO_CREATE: раньше pending() с FLAG_UPDATE_CURRENT сначала
+               создавал запись в system_server — только чтобы её отменить
+               (при перепланировании это ~8 лишних IPC на будильник). */
+            PendingIntent pendingIntent = pendingExisting(context, requestCode, action, id);
+            if (pendingIntent == null) {
+                return;
+            }
+            AlarmManager manager = alarmManager(context);
             if (manager != null) {
                 manager.cancel(pendingIntent);
             }
@@ -578,7 +723,7 @@ final class AlarmScheduler {
 
     private static void setExactSilent(Context context, long at, int requestCode,
                                        String action, int id) {
-        AlarmManager manager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        AlarmManager manager = alarmManager(context);
         if (manager == null) {
             return;
         }
@@ -615,9 +760,12 @@ final class AlarmScheduler {
      * Устанавливает будильник с надёжным фолбэком.
      * Возвращает название использованного способа (для журнала).
      */
+    /* Show-intent для setAlarmClock один на всё приложение — не пересоздавать. */
+    private static volatile PendingIntent cachedShowIntent;
+
     private static String setAlarm(Context context, long triggerAt, PendingIntent operation,
                                    boolean withClock) {
-        AlarmManager manager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        AlarmManager manager = alarmManager(context);
         if (manager == null) {
             log(context, "setAlarm: AlarmManager недоступен");
             return "none";
@@ -625,10 +773,12 @@ final class AlarmScheduler {
         /* 1. setAlarmClock — самый надёжный: значок в статус-баре, не засыпает в Doze. */
         if (withClock) {
             try {
-                Intent show = new Intent(context, MainActivity.class);
-                PendingIntent showIntent = PendingIntent.getActivity(context, 10, show,
-                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                manager.setAlarmClock(new AlarmManager.AlarmClockInfo(triggerAt, showIntent), operation);
+                if (cachedShowIntent == null) {
+                    Intent show = new Intent(context, MainActivity.class);
+                    cachedShowIntent = PendingIntent.getActivity(context, 10, show,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                }
+                manager.setAlarmClock(new AlarmManager.AlarmClockInfo(triggerAt, cachedShowIntent), operation);
                 return "setAlarmClock";
             } catch (Exception exception) {
                 log(context, "setAlarmClock: " + exception.getClass().getSimpleName()

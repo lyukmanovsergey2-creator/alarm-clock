@@ -652,6 +652,23 @@ public class AlarmService extends Service {
         if (manager == null) {
             return;
         }
+        /* Повторный старт (двойной тап теста, перекрывающиеся доставки):
+           сначала отпускаем прежние lock-и, иначе первый экземпляр висит
+           бесхозным до своего 10-минутного таймаута. */
+        if (partialWakeLock != null) {
+            try {
+                if (partialWakeLock.isHeld()) partialWakeLock.release();
+            } catch (Exception ignored) {
+            }
+            partialWakeLock = null;
+        }
+        if (screenWakeLock != null) {
+            try {
+                if (screenWakeLock.isHeld()) screenWakeLock.release();
+            } catch (Exception ignored) {
+            }
+            screenWakeLock = null;
+        }
         try {
             partialWakeLock = manager.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK, "CleanAlarm:ring");

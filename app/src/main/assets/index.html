@@ -16,7 +16,7 @@
     --line-strong: rgba(255, 255, 255, .2);
     --text: #eceee7;
     --muted: #868b93;
-    --dim: #5f646c;
+    --dim: #7a8089;
     --accent: #d7ff57;
     --accent-ink: #0a0b0d;
     --danger: #ff6b5e;
@@ -83,6 +83,12 @@
   /* Атрибут hidden всегда сильнее наших display-правил (иначе кнопки звонка
      показывались и в обычном режиме). */
   [hidden] { display: none !important; }
+
+  /* Видимый фокус с клавиатуры — у полей ввода outline отключён под это правило. */
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 
   html, body {
     height: 100%;
@@ -357,7 +363,10 @@
     height: 22px;
     border-radius: var(--r-knob);
     background: var(--knob);
-    transition: left .22s cubic-bezier(.2, .8, .2, 1), background .22s;
+    /* transform вместо left: движение ползунка идёт на композиторе,
+       без перекомпоновки на каждый кадр. */
+    transform: translateX(0);
+    transition: transform .22s cubic-bezier(.2, .8, .2, 1), background .22s;
   }
 
   .switch[aria-checked="true"] {
@@ -366,7 +375,7 @@
   }
 
   .switch[aria-checked="true"] span {
-    left: 23px;
+    transform: translateX(20px);
     background: var(--knob-on);
   }
 
@@ -453,10 +462,19 @@
     backdrop-filter: blur(7px);
     opacity: 0;
     pointer-events: none;
-    transition: opacity .3s ease;
+    /* Закрытые шторки не держим в компоновке/paint: visibility прячет их
+       (и убирает из таб-порядка), но с задержкой .35s — чтобы анимация
+       закрытия (.34s у .sheet) успела проиграться. */
+    visibility: hidden;
+    transition: opacity .3s ease, visibility 0s .35s;
   }
 
-  .overlay.open { opacity: 1; pointer-events: auto; }
+  .overlay.open {
+    opacity: 1;
+    pointer-events: auto;
+    visibility: visible;
+    transition: opacity .3s ease, visibility 0s 0s;
+  }
 
   .sheet {
     width: 100%;
@@ -651,8 +669,6 @@
   .btn-ghost { background: var(--ghost-bg); color: var(--text); }
   .btn-primary { background: var(--accent); color: var(--accent-ink); }
   .btn-danger { background: none; border: 1px solid var(--danger-line); color: var(--danger); }
-  body.light .btn-danger { border-color: rgba(201, 75, 66, .4); }
-  body.light .btn-danger:active { background: rgba(201, 75, 66, .08); }
 
   /* Строка-кнопка внутри шторки настроек (звук) */
   .setrow {
@@ -862,7 +878,6 @@
   }
   .arow:last-child { border-bottom: 0; }
   .arow:active { background: var(--press); }
-  body.light .arow:active { background: rgba(20, 24, 12, .05); }
 
   .atime {
     font-family: var(--num-font);
@@ -907,8 +922,6 @@
   }
   .create { width: 100%; }
 
-  body.light .arow { border-bottom-color: rgba(20, 24, 12, .07); }
-  body.light .arow:active { background: rgba(20, 24, 12, .05); }
 
   /* ————— Шторка настроек ————— */
   .sheet.tall { height: 88vh; max-height: 88vh; }
@@ -1187,7 +1200,7 @@
     --line-strong: rgba(18, 20, 25, .26);
     --text: #121419;
     --muted: #5c626b;
-    --dim: #8a909a;
+    --dim: #5f666f;
     --accent: #2e8ef0;
     --accent-ink: #ffffff;
     --danger: #c0392b;
@@ -1242,7 +1255,7 @@
     --line-strong: rgba(240, 233, 219, .3);
     --text: #f0e9db;
     --muted: #a79c8b;
-    --dim: #7d7263;
+    --dim: #9a8d76;
     --accent: #d8744c;
     --accent-ink: #17130f;
     --danger: #e0796e;
@@ -1307,7 +1320,7 @@
     --line-strong: rgba(28, 25, 21, .28);
     --text: #1c1915;
     --muted: #6f675a;
-    --dim: #948a79;
+    --dim: #6b6151;
     --accent: #b24a25;
     --accent-ink: #fbf8f1;
     --danger: #a02f26;
@@ -1378,7 +1391,7 @@
     --line-strong: rgba(232, 239, 230, .26);
     --text: #e8efe6;
     --muted: #93a091;
-    --dim: #6d7a6d;
+    --dim: #8a978a;
     --accent: #8fc7a6;
     --accent-ink: #0f1712;
     --danger: #e38b84;
@@ -1443,7 +1456,7 @@
     --line-strong: rgba(29, 35, 30, .22);
     --text: #1d231e;
     --muted: #5a665b;
-    --dim: #8c968c;
+    --dim: #5e6a60;
     --accent: #2f6b4f;
     --accent-ink: #f4f8f1;
     --danger: #a6453f;
@@ -1491,6 +1504,11 @@
 
   @media (max-height: 640px) {
     .daysrow { padding-bottom: 8px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .overlay, .sheet, .switch span, .ticks .mk, .toast { transition: none !important; }
+    .btn:active { transform: none; }
   }
 </style>
 </head>

@@ -89,6 +89,12 @@ public class RadioPrepService extends Service {
 
     private void acquireWakeLock() {
         if (wakeLock != null) {
+            /* Повторный onStartCommand: освежить таймаут, иначе второй запуск
+               полагался на остаток первого (а стоп-таймер уже сброшен). */
+            try {
+                wakeLock.acquire(RadioPrewarm.LEAD_MS + 6000L);
+            } catch (Exception ignored) {
+            }
             return;
         }
         try {

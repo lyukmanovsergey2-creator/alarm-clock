@@ -113,6 +113,10 @@
     } catch (e) { /* вибрация недоступна — не мешаем */ }
   }
   var state = loadState();
+  /* Будильники как распарсены loadState на старте: после syncFromNative
+     (натив — источник истины) может понадобиться вернуть их без повторного
+     парсинга localStorage (раньше было до 3 парсов на холодном старте). */
+  var storedAlarmsAtLoad = state.alarms.slice();
   var sounds = [{ title: 'По умолчанию', uri: '' }];
   var previewTimer = 0;
   var audioCtx = null;
@@ -387,18 +391,33 @@
     ticksEl.appendChild(tickMark);
   })();
 
+  /* Тик раз в секунду: пишем в DOM только при изменении значения.
+     Цифры часов и «через N мин» меняются раз в минуту, а не раз в секунду —
+     без гарда было ~5 DOM-записей/сек с нулевым визуальным эффектом. */
+  var lastTimeText = '', lastNextText = '', lastTickKey = '';
+  function setTimeText(v) {
+    if (lastTimeText !== v) { lastTimeText = v; timeBtn.textContent = v; }
+  }
+  function setNextText(v) {
+    if (lastNextText !== v) { lastNextText = v; nextText.textContent = v; }
+  }
+
   function renderTicks(alarm) {
     if (!ticksEl || !tickMark) return;
+    var hidden, pct = '', opacity;
     if (!alarm) {
-      tickMark.hidden = true;
-      ticksEl.style.opacity = '.45';
-      return;
+      hidden = true; opacity = '.45';
+    } else {
+      hidden = false; opacity = '1';
+      var minutes = alarm.hour * 60 + alarm.minute;
+      pct = Math.min(99, Math.max(1, minutes / 1440 * 100)) + '%';
     }
-    ticksEl.style.opacity = '1';
-    var minutes = alarm.hour * 60 + alarm.minute;
-    var pct = Math.min(99, Math.max(1, minutes / 1440 * 100));
-    tickMark.hidden = false;
-    tickMark.style.left = pct + '%';
+    var key = (hidden ? '1' : '0') + '|' + pct + '|' + opacity;
+    if (key === lastTickKey) return;
+    lastTickKey = key;
+    tickMark.hidden = hidden;
+    if (pct) tickMark.style.left = pct;
+    ticksEl.style.opacity = opacity;
   }
 
   /* ————— Тема и исполнение ————— */
@@ -452,14 +471,14 @@
 
     /* Верхние часы: актуальное время (интервал renderTop держит их свежими) */
     var dn = new Date();
-    timeBtn.textContent = formatHM(dn.getHours(), dn.getMinutes());
+    setTimeText(formatHM(dn.getHours(), dn.getMinutes()));
     nowText.hidden = true; /* дублирует часы — подсказка остаётся в nextText */
     if (nearest.alarm) {
       metaMid.hidden = false;
-      nextText.textContent = (nearest.alarm.label || 'Будильник') + ' · ' + humanDuration(nearest.ts - Date.now());
+      setNextText((nearest.alarm.label || 'Будильник') + ' · ' + humanDuration(nearest.ts - Date.now()));
     } else {
       metaMid.hidden = true;
-      nextText.textContent = state.alarms.length === 0 ? 'создайте будильник кнопкой ниже' : 'все выключены';
+      setNextText(state.alarms.length === 0 ? 'создайте будильник кнопкой ниже' : 'все выключены');
     }
 
     renderTicks(nearest.alarm || null);
@@ -478,7 +497,10 @@
     }
 
     renderList();
-    renderSettings();
+    /* Настройки перерисовываем только при открытой шторке: при открытии
+       openSheet() зовёт renderSettings() сам. Раньше render() на любое
+       действие (тумблер, выбор темы) перестраивал и скрытую шторку. */
+    if (moreOverlay.classList.contains('open')) renderSettings();
   }
 
   /* Лёгкое обновление раз в секунду: только верхние часы и «через …».
@@ -486,11 +508,11 @@
   function renderTop() {
     var nearest = nearestEnabled();
     var dn = new Date();
-    timeBtn.textContent = formatHM(dn.getHours(), dn.getMinutes());
+    setTimeText(formatHM(dn.getHours(), dn.getMinutes()));
     nowText.hidden = true;
     if (nearest.alarm) {
       metaMid.hidden = false;
-      nextText.textContent = (nearest.alarm.label || 'Будильник') + ' · ' + humanDuration(nearest.ts - Date.now());
+      setNextText((nearest.alarm.label || 'Будильник') + ' · ' + humanDuration(nearest.ts - Date.now()));
     }
     renderTicks(nearest.alarm || null);
   }
@@ -676,13 +698,22 @@
     }
   }
 
+  /* will-change ставится на драге, но раньше никогда не снимался —
+     композитный слой свйпнутой строки жил до перерисовки списка.
+     Снимаем после .2s-перехода возврата. */
+  function scheduleWillChangeClear(row) {
+    if (!row || !row._content) return;
+    var content = row._content;
+    setTimeout(function () { content.style.willChange = ''; }, 260);
+  }
+
   function closeOpenSwipe() {
     if (!openSwipe) return;
     var row = openSwipe.row;
     openSwipe = null;
     if (!row) return;
     row._offset = 0;
-    setRowOffset(row, 0, true);
+    setRowOffset(row, 0, true); scheduleWillChangeClear(row);
   }
 
   /* После драга гасим случайный click, чтобы не открылся редактор */
@@ -753,7 +784,7 @@
       if (onSwitch && !decided) {
         swiping = false;
         row._offset = 0;
-        setRowOffset(row, 0, true);
+        setRowOffset(row, 0, true); scheduleWillChangeClear(row);
         suppressClick(row);
         suppressTapUntil = Date.now() + 450;
         /* переключаем следующим тиком: синтетический click успеет погаситься
@@ -774,7 +805,7 @@
       /* Отпущено вне зелёной зоны — строка плавно возвращается на место,
          промежуточного «приоткрытого» состояния нет */
       row._offset = 0;
-      setRowOffset(row, 0, true);
+      setRowOffset(row, 0, true); scheduleWillChangeClear(row);
       openSwipe = null;
     }, { capture: true, passive: true });
 
@@ -783,7 +814,7 @@
       tracking = false;
       swiping = false;
       row._offset = 0;
-      setRowOffset(row, 0, true);
+      setRowOffset(row, 0, true); scheduleWillChangeClear(row);
       if (openSwipe && openSwipe.row === row) openSwipe = null;
     }, { capture: true, passive: true });
   }
@@ -851,8 +882,15 @@
     toast('Будильник удалён');
   }
 
+  /* Разметка настроек статична — NodeList-ы кэшируем один раз вместо
+     querySelectorAll на каждый renderSettings. */
+  var cachedSettingsGroups = null, cachedThemeCards = null;
+
   function renderSettings() {
-    var groups = moreOverlay.querySelectorAll('.chips[data-key]');
+    if (!cachedSettingsGroups) {
+      cachedSettingsGroups = moreOverlay.querySelectorAll('.chips[data-key]');
+    }
+    var groups = cachedSettingsGroups;
     for (var g = 0; g < groups.length; g++) {
       var key = groups[g].getAttribute('data-key');
       var chips = groups[g].querySelectorAll('.chip');
@@ -861,7 +899,10 @@
         chips[i].classList.toggle('on', key === 'light' ? (v === 1) === !!state.light : v === state[key]);
       }
     }
-    var cards = moreOverlay.querySelectorAll('.theme-card');
+    if (!cachedThemeCards) {
+      cachedThemeCards = moreOverlay.querySelectorAll('.theme-card');
+    }
+    var cards = cachedThemeCards;
     for (var tc = 0; tc < cards.length; tc++) {
       var on = Number(cards[tc].getAttribute('data-theme-id')) === state.theme;
       cards[tc].classList.toggle('on', on);
@@ -911,6 +952,7 @@
     try { ns = JSON.parse(bridge.getState()); } catch (e) { return; }
     if (!ns) return;
 
+    var prevRinging = ringingId;
     ringingId = ns.ringing === undefined ? -1 : (ns.ringing === null ? -1 : Number(ns.ringing));
 
     var nativeAlarms = [];
@@ -940,15 +982,27 @@
       if (!editing) render();
       else renderList();
     }
+    /* Вызывающие (visibilitychange/__nativeResume) решают по этому флагу,
+       нужен ли полный render; смена звонящего будильника тоже требует его. */
+    return changed || ringingId !== prevRinging;
   }
 
   /* ————— Звуки ————— */
+  /* Системный список через мост берём один раз за сессию (нативная сторона
+     кэширует так же); свои звуки и радио досыпаются из state на каждый вызов. */
+  var cachedSystemSounds = null;
+
   function loadSoundList() {
     var system = [{ title: 'По умолчанию', uri: '' }];
-    if (bridge && typeof bridge.getAlarmSounds === 'function') {
+    if (cachedSystemSounds) {
+      system = cachedSystemSounds;
+    } else if (bridge && typeof bridge.getAlarmSounds === 'function') {
       try {
         var list = JSON.parse(bridge.getAlarmSounds());
-        if (Array.isArray(list) && list.length) system = list;
+        if (Array.isArray(list) && list.length) {
+          system = list;
+          cachedSystemSounds = list;
+        }
       } catch (e) { /* остаётся по умолчанию */ }
     } else {
       system = [
@@ -1056,13 +1110,15 @@
     return out;
   }
 
-  function rememberStation(title, url) {
+  function rememberStation(title, url, skipSave) {
     var list = [{ title: title, url: url }];
     for (var i = 0; i < state.radioStations.length; i++) {
       if (state.radioStations[i].url !== url) list.push(state.radioStations[i]);
     }
     state.radioStations = list.slice(0, 12);
-    saveState();
+    /* chooseRadio сохраняет состояние сам после выбора — второй saveState
+       на тот же тап не нужен. */
+    if (!skipSave) saveState();
   }
 
   function removeRadioStation(url) {
@@ -1154,7 +1210,7 @@
   }
 
   function chooseRadio(title, url) {
-    rememberStation(title, url);
+    rememberStation(title, url, true);
 
     if (picking === 'alarm' && editAlarm) {
       editAlarm.soundUri = url;
@@ -1201,9 +1257,9 @@
       return;
     }
     var title = hostOf(url);
-    rememberStation(title, url);
     if (input) input.value = '';
-    buildRadioList();
+    /* chooseRadio сам запоминает станцию и перестраивает список один раз —
+       раньше здесь были лишние rememberStation+buildRadioList до него. */
     chooseRadio(title, url);
   }
 
@@ -1794,7 +1850,9 @@
       }
       saveState();
       applyTheme();
-      render();
+      /* Тема/исполнение меняют только CSS-переменные — список не трогаем,
+         обновляем подсветку самих настроек. */
+      renderSettings();
       pushSettings();
       haptic(8);
     });
@@ -1808,7 +1866,7 @@
       state.theme = clamp(parseInt(num(id, 0), 10), 0, 2);
       saveState();
       applyTheme();
-      render();
+      renderSettings();
       pushSettings();
       haptic(10);
     });
@@ -1969,12 +2027,15 @@
   });
 
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden) { syncFromNative(); render(); } else { stopPreview(); }
+    if (!document.hidden) {
+      /* Полный render — только если натив сообщил изменения; иначе
+         достаточно освежить часы (иначе каждый возврат перестраивал список). */
+      if (syncFromNative()) render(); else renderTop();
+    } else { stopPreview(); }
   });
 
   window.__nativeResume = function () {
-    syncFromNative();
-    render();
+    if (syncFromNative()) render(); else renderTop();
     if (moreOverlay.classList.contains('open')) refreshHealth();
   };
 
@@ -1982,29 +2043,18 @@
   loadSoundList();
   applyTheme();
   syncFromNative();
-  /* Если в v1 был включён будильник, а нативная миграция не создала его — пушим. */
-  if (bridge && state.alarms.length === 0 && hadOldAlarm()) {
-    var restored = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
-    if (restored && Array.isArray(restored.alarms) && restored.alarms.length) {
-      state.alarms = restored.alarms;
-    }
+  /* Если в v1 был включён будильник, а нативная миграция не создала его — пушим.
+     Будильники берём из loadState (уже нормализованные), без перепарсинга. */
+  if (bridge && state.alarms.length === 0 && storedAlarmsAtLoad.length) {
+    state.alarms = storedAlarmsAtLoad.slice();
   }
   render();
+  /* pushState(applyConfig) уже пишет общие настройки через writeSettings —
+     второй pushSettings на старте только дублировал пейлоад и парсинг. */
   pushState();
-  pushSettings();
   setInterval(function () {
-    if (!editing) renderTop();
+    if (document.hidden || editing) return;
+    renderTop();
   }, 1000);
   setTimeout(syncFromNative, 600);
-
-  function hadOldAlarm() {
-    /* v1-данные уже перенесены в v2 при loadState: миграционный будильник
-       попадает в state через loadState только если натив вернул пусто. */
-    try {
-      var s = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
-      return Array.isArray(s.alarms) && s.alarms.length > 0;
-    } catch (e) {
-      return false;
-    }
-  }
 })();

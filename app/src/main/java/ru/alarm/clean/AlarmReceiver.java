@@ -56,6 +56,16 @@ public class AlarmReceiver extends BroadcastReceiver {
                     .putInt(AlarmScheduler.key(id, "snoozeCount"), 0)
                     .apply();
 
+            /* Сервис звонка — первым: раньше перепланирование следующего
+               (IPC в AlarmManager + журнал) шло до старта звука и добавляло
+               задержку на критическом пути. Дедуп по lastFiredAt (выше)
+               защищает от второго канала в любом порядке. */
+            try {
+                AlarmService.start(context, sound, false, id);
+                AlarmScheduler.logLine(context, "ALARM " + id + ": сервис запущен");
+            } catch (Exception exception) {
+                AlarmScheduler.logLine(context, "ALARM " + id + ": сервис НЕ запустился: " + exception);
+            }
             if (repeat) {
                 /* Повторяющийся — сразу ставим следующий звонок. */
                 AlarmScheduler.scheduleNextRepeat(context, id);
@@ -66,12 +76,6 @@ public class AlarmReceiver extends BroadcastReceiver {
                         .putLong(AlarmScheduler.key(id, "triggerAt"), 0)
                         .apply();
                 AlarmScheduler.cancelPendingAlarmOnly(context, id);
-            }
-            try {
-                AlarmService.start(context, sound, false, id);
-                AlarmScheduler.logLine(context, "ALARM " + id + ": сервис запущен");
-            } catch (Exception exception) {
-                AlarmScheduler.logLine(context, "ALARM " + id + ": сервис НЕ запустился: " + exception);
             }
         } else if (AlarmScheduler.ACTION_PREPARE.equals(action)) {
             /* За 12 секунд до звонка: тихо готовим интернет-радио. */
